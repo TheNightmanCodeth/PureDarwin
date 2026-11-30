@@ -8,7 +8,15 @@
 extern long fake_bos;
 
 // the rest of the driver, as far as these two files reach
-int pd_msm_stage(void) { return (0); }
+#include "../pd_msm_gpu.c"
+#include <assert.h>
+
+// Probe and boot-framebuffer helpers are outside this fixture.
+const struct pd_msm_iommu pd_msm_iommu_v1 = {0}, pd_msm_iommu_smmu500 = {0};
+struct pd_msm_bo *pd_msm_fb_bo(u32 *w, u32 *h, u32 *pitch) { abort(); }
+void *devm_platform_ioremap_resource(struct platform_device *p, unsigned int i) { abort(); }
+int devm_clk_bulk_get_all(struct device *d, struct clk_bulk_data **c) { abort(); }
+int clk_bulk_prepare_enable(int n, const struct clk_bulk_data *c) { abort(); }
 
 static int sGmuMaps;
 int
@@ -58,6 +66,12 @@ static struct {
     struct clk *clk[6];
     u8 zapbuf[0x100000];
     bool cp_alive, gmu_boots, hfi_alive, hfi_bad_ack, oob_grants;
+    irq_handler_t handler;
+    void *irq_arg;
+    bool wait_locked, woke;
+    const void *sleep_event;
+    void (*on_sleep)(void);
+    unsigned sleeps;
     u32 cp_rptr;
     u32 wptrs[32];          // every CP_RB_WPTR write
     int nwptr;
@@ -68,6 +82,66 @@ static struct {
     u32 written[2][1024];   // offsets written in the gpu (0) and gmu (1) windows
     int nwritten[2];
 } F;
+
+int platform_get_irq(struct platform_device *pdev, unsigned int i)
+{
+    return pdev == &F.pdev && i == 0 ? 1 : -EINVAL;
+}
+
+int request_irq(unsigned int irq, irq_handler_t handler, unsigned long flags,
+    const char *name, void *arg)
+{
+    if (irq != 1 || F.handler)
+        return -EBUSY;
+    F.handler = handler;
+    F.irq_arg = arg;
+    return 0;
+}
+
+int pd_platform_free_irq_checked(unsigned int irq, void *arg)
+{
+    if (irq != 1 || !F.handler || arg != F.irq_arg)
+        return -EINVAL;
+    F.handler = NULL;
+    return 0;
+}
+
+int pdos_wait_lock(void)
+{
+    assert(!F.wait_locked);
+    F.wait_locked = true;
+    return 0;
+}
+
+void pdos_wait_unlock(int state)
+{
+    assert(F.wait_locked);
+    F.wait_locked = false;
+}
+
+void pdos_wakeup(const void *event, int all)
+{
+    assert(F.wait_locked && all);
+    if (event == F.sleep_event)
+        F.woke = true;
+}
+
+// Schedule the scripted action at the point a waiter becomes interruptible.
+int pdos_wait_sleep(const void *event, s64 us, int interruptible, int *state)
+{
+    assert(!F.sleep_event && us > 0);
+    F.sleep_event = event;
+    F.sleeps++;
+    F.woke = false;
+    pdos_wait_unlock(*state);
+    if (F.on_sleep)
+        F.on_sleep();
+    if (!F.woke)
+        udelay(us);
+    *state = pdos_wait_lock();
+    F.sleep_event = NULL;
+    return F.woke ? 0 : -ETIMEDOUT;
+}
 
 static void
 note_write(int which, u32 off)
@@ -121,6 +195,8 @@ static void
 gpu_write_hook(struct fake_win *w, u32 off, u32 v)
 {
     note_write(0, off);
+    if (off == RBBM_INT_CLEAR_CMD * 4)
+        fake_reg_set(w, RBBM_INT_0_STATUS * 4, fake_reg(w, RBBM_INT_0_STATUS * 4) & ~v);
     if (off != CP_RB_WPTR * 4)
         return;
     if (F.nwptr < (int)nitems(F.wptrs))
@@ -360,6 +436,7 @@ TEST(warm_start_skips_zap)
     CHECK_EQ(a6xx_start(&F.mdev), 0);
     F.nwptr = 0;
     fake_nsmc = 0;
+    CHECK_EQ(a6xx_irq_stop(&F.mdev), 0);
     F.cp_rptr = 0;
     CHECK_EQ(a6xx_start(&F.mdev), 0);
     CHECK_EQ(F.nwptr, 2);
@@ -524,8 +601,178 @@ TEST(full_ring_is_refused)
 
     for (n = 0; n < RING_DWORDS && err == 0; n++)
         err = a6xx_submit(&F.mdev, NULL, &ib, &dw, 1, n + 1);
-    CHECK_EQ(err, -EBUSY);
+    CHECK_EQ(err, -EAGAIN);
     CHECK(n > 1);
+}
+
+// Exercise the common submit/wait API with the A690 backend and its registered IRQ.
+static void
+start_gpu(void)
+{
+    static const struct pd_msm_info info = { .funcs = &pd_msm_a6xx_funcs };
+    soc();
+    F.mdev.info = &info;
+    mutex_init(&F.mdev.gpu.start_lock);
+    CHECK_EQ(a6xx_init(&F.mdev), 0);
+    CHECK_EQ(pd_msm_gpu_start(&F.mdev), 0);
+    CHECK(F.mdev.gpu.irq_fences && F.handler);
+}
+
+static int
+submit_bo(struct pd_msm_bo *bo, u32 *seq)
+{
+    u64 ib = 0x100000000ull;
+    u32 dw = 4;
+    return pd_msm_gpu_submit(&F.mdev, NULL, &ib, &dw, 1, &bo, 1, seq);
+}
+
+static void
+deliver_completion(void)
+{
+    cp_run(F.mdev.gpu.wptr);
+    fake_reg_set(F.gpuw, RBBM_INT_0_STATUS * 4, INT0_CACHE_FLUSH_TS | 1);
+    CHECK_EQ(F.handler(1, F.irq_arg), IRQ_HANDLED);
+    CHECK_EQ(fake_reg(F.gpuw, RBBM_INT_0_STATUS * 4), 1);
+    CHECK(F.woke);
+}
+
+TEST(fence_irq_wakes_registered_waiter)
+{
+    struct pd_msm_bo bo = {0};
+    u32 seq = 0;
+    start_gpu();
+    F.cp_alive = false;
+    CHECK_EQ(submit_bo(&bo, &seq), 0);
+    CHECK_EQ(seq, 1);
+    fake_reg_set(F.gpuw, RBBM_INT_0_STATUS * 4, 1);
+    CHECK_EQ(F.handler(1, F.irq_arg), IRQ_NONE);
+    F.on_sleep = deliver_completion;
+    CHECK_EQ(pd_msm_gpu_wait(&F.mdev, seq, 500000), 0);
+    CHECK_EQ(pd_msm_gpu_wait(&F.mdev, seq, 0), 0);
+    CHECK_EQ(F.sleeps, 1);
+}
+
+TEST(fence_timeout_allows_later_completion)
+{
+    struct pd_msm_bo bo = {0};
+    u32 seq = 0;
+    start_gpu();
+    F.cp_alive = false;
+    CHECK_EQ(submit_bo(&bo, &seq), 0);
+    CHECK_EQ(pd_msm_gpu_wait(&F.mdev, seq, 500000), -ETIMEDOUT);
+    cp_run(F.mdev.gpu.wptr);
+    CHECK_EQ(pd_msm_gpu_wait(&F.mdev, seq, 0), 0);
+}
+
+static void
+fill_ring(struct pd_msm_bo *bo)
+{
+    u32 seq;
+    F.cp_alive = false;
+    for (unsigned i = 0; i < RING_DWORDS; i++) {
+        if (submit_bo(bo, &seq) == -EBUSY)
+            return;
+    }
+    CHECK(false);
+}
+
+static void
+competing_submit(void)
+{
+    struct pd_msm_bo other = {0};
+    u32 seq = 0;
+    u32 previous = F.mdev.gpu.seqno;
+    CHECK_EQ(F.mdev.gpu.lock.held, 0);
+    deliver_completion();
+    CHECK_EQ(submit_bo(&other, &seq), 0);
+    CHECK_EQ(seq, previous + 1);
+    CHECK_EQ(other.last_fence, seq);
+}
+
+TEST(full_ring_sleeps_and_retries_after_competing_submit)
+{
+    struct pd_msm_bo bo = {0}, pending = {0};
+    u32 seq = 0;
+    start_gpu();
+    fill_ring(&bo);
+    u32 previous = F.mdev.gpu.seqno;
+    CHECK_EQ(bo.last_fence, previous);
+    unsigned sleeps = F.sleeps;
+    F.on_sleep = competing_submit;
+    CHECK_EQ(submit_bo(&pending, &seq), 0);
+    CHECK_EQ(F.sleeps, sleeps + 1);
+    CHECK_EQ(seq, previous + 2);
+    CHECK_EQ(pending.last_fence, seq);
+}
+
+static void
+consume_without_irq(void)
+{
+    CHECK_EQ(F.mdev.gpu.lock.held, 0);
+    cp_run(F.mdev.gpu.wptr);
+}
+
+TEST(full_ring_rechecks_space_without_irq)
+{
+    struct pd_msm_bo bo = {0};
+    u32 seq = 0;
+    start_gpu();
+    fill_ring(&bo);
+    unsigned sleeps = F.sleeps;
+    u32 previous = F.mdev.gpu.seqno;
+    F.on_sleep = consume_without_irq;
+    CHECK_EQ(submit_bo(&bo, &seq), 0);
+    CHECK_EQ(seq, previous + 1);
+    CHECK_EQ(F.sleeps, sleeps + 1);
+}
+
+static void
+shutdown_during_wait(void)
+{
+    CHECK_EQ(pd_msm_gpu_shutdown(&F.mdev), 0);
+    CHECK(F.woke && !F.handler);
+}
+
+TEST(shutdown_wakes_fence_waiter)
+{
+    start_gpu();
+    F.on_sleep = shutdown_during_wait;
+    CHECK_EQ(pd_msm_gpu_wait(&F.mdev, 1, 500000), -ENODEV);
+    CHECK_EQ(pd_msm_op_enter(&F.mdev), -ENODEV);
+    CHECK_EQ(F.sleeps, 1);
+}
+
+TEST(shutdown_wakes_ring_waiter_without_publishing)
+{
+    struct pd_msm_bo bo = {0}, pending = {0};
+    u32 seq = 12345;
+    start_gpu();
+    fill_ring(&bo);
+    u32 previous = F.mdev.gpu.seqno;
+    F.on_sleep = shutdown_during_wait;
+    CHECK_EQ(submit_bo(&pending, &seq), -ENODEV);
+    CHECK_EQ(seq, 12345);
+    CHECK_EQ(F.mdev.gpu.seqno, previous);
+    CHECK_EQ(pending.last_fence, 0);
+}
+
+static void
+leave_during_shutdown(void)
+{
+    CHECK_EQ(F.sleep_event, &F.mdev.gpu.drain_event);
+    CHECK_EQ(pd_msm_op_enter(&F.mdev), -ENODEV);
+    pd_msm_op_leave(&F.mdev);
+    CHECK(F.woke);
+}
+
+TEST(shutdown_drains_admitted_operation)
+{
+    start_gpu();
+    CHECK_EQ(pd_msm_op_enter(&F.mdev), 0);
+    F.on_sleep = leave_during_shutdown;
+    CHECK_EQ(pd_msm_gpu_shutdown(&F.mdev), 0);
+    CHECK_EQ(F.sleeps, 1);
+    CHECK_EQ(F.mdev.gpu.active_ops, 0);
 }
 
 // gmu image
@@ -699,6 +946,13 @@ TEST_MAIN("a6xx",
     T(submit_emits_fence_and_completes),
     T(submissions_wrap_the_ring),
     T(full_ring_is_refused),
+    T(fence_irq_wakes_registered_waiter),
+    T(fence_timeout_allows_later_completion),
+    T(full_ring_sleeps_and_retries_after_competing_submit),
+    T(full_ring_rechecks_space_without_irq),
+    T(shutdown_wakes_fence_waiter),
+    T(shutdown_wakes_ring_waiter_without_publishing),
+    T(shutdown_drains_admitted_operation),
     T(gmu_image_places_blocks),
     T(gmu_image_rejects_wrapping_block),
     T(gmu_image_rejects_truncated_block),
