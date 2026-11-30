@@ -313,6 +313,7 @@ fake_node_clock(struct device_node *np, const char *name)
 void
 fake_node_child(struct device_node *np, struct device_node *child)
 {
+    child->parent = np;
     np->children[np->nchildren++] = child;
 }
 
@@ -368,6 +369,8 @@ of_iomap(struct device_node *np, int index)
 int
 of_property_match_string(struct device_node *np, const char *prop, const char *s)
 {
+    if (!strcmp(prop, "firmware-name"))
+        return np->firmware_name && !strcmp(np->firmware_name, s) ? 0 : -ENOENT;
     for (int i = 0; i < np->nclocks; i++)
         if (strcmp(np->clock_names[i], s) == 0)
             return (i);

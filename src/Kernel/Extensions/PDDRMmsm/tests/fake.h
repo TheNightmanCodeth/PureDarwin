@@ -31,6 +31,8 @@ struct fake_phandle {
 struct device_node {
     const char *full_name;
     const char *compatible;
+    const char *firmware_name;
+    struct device_node *parent;
     struct fake_phandle phandles[FAKE_MAX];
     int nphandles;
     struct fake_win *wins[FAKE_MAX];
