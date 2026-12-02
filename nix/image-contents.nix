@@ -738,6 +738,8 @@ let
         extraKexts = [
           "${drmMsmArm64Build}/System/Library/Extensions/PDDRMDri.kext"
           "${drmMsmArm64Build}/System/Library/Extensions/PDDRMmsm.kext"
+          "${kextsArm64Build}/System/Library/Extensions/IO80211Family.kext"
+          "${kextsArm64Build}/System/Library/Extensions/PDQwx.kext"
         ];
         # with msm the kexts ran 1.5 MB past the 16 MB below the kernel: drivers for other boards,
         # qemu and usb 1/2 hosts go. the x13s keeps i2c hid, xhci, gop, nvme and the filesystems
@@ -1026,7 +1028,7 @@ let
       # X13s disk image: ESP + read-write ext4 root on the boot stick, no ramdisk
       imageArm64Sc8280xpBuild = pkgs.callPackage ../image.nix {
         baseSystem = splitBaseSystemArm64Sc8280xp;
-        extraPackages = [ zshArm64Build libiconvArm64Build toyboxArm64Build adrenoFirmwareBuild ]
+        extraPackages = [ zshArm64Build libiconvArm64Build toyboxArm64Build adrenoFirmwareBuild qwxFirmwareBuild ]
           ++ lib.optional (a690GlArm64Bundle != null) a690GlArm64Bundle
           ++ lib.optional (argonMsmArm64Bundle != null) argonMsmArm64Bundle
           ++ [ argonDesktopMsmArm64Bundle ];
@@ -1038,7 +1040,7 @@ let
         rootMB = 2048;
         rootUUID = "5c8a1f3e-2b7d-4e91-a6c4-0d3f8e2b9a17";
         imageFileName = "puredarwin-arm64-sc8280xp.img";
-        bootArgs = "-v debug=0x218 -nogzalloc_mode keepsyms=1 serial=0 hid-legacy-shim=1 msgbuf=1048576 boot-uuid=5C8A1F3E-2B7D-4E91-A6C4-0D3F8E2B9A17 pdmsm=1 pdmsmfb=1";
+        bootArgs = "-v debug=0x218 -nogzalloc_mode keepsyms=1 serial=0 hid-legacy-shim=1 msgbuf=1048576 boot-uuid=5C8A1F3E-2B7D-4E91-A6C4-0D3F8E2B9A17 pdmsm=1 pdmsmfb=1 qwxvariant=LE_X13S";
       };
       imageArm64Bcm2837Build = pkgs.callPackage ../image.nix {
         baseSystem = splitBaseSystemArm64VirtMinimal;
